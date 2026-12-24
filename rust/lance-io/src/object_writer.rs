@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -1119,7 +1120,7 @@ enum LocalWriteState {
 }
 
 struct WritingState {
-    writer: tokio::io::BufWriter<tokio::fs::File>,
+    writer: LocalFileSink,
     cursor: usize,
     /// Temp path that auto-deletes on drop. Set to `None` after `persist()`.
     temp_path: tempfile::TempPath,
@@ -1134,6 +1135,266 @@ struct WritingState {
 /// alignment padding into fewer `spawn_blocking` `write(2)` syscalls.
 const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
 
+/// Experiment: `LANCE_LOCAL_WRITER_THREAD=1` hands buffers to a dedicated thread that issues the
+/// `write(2)` calls, instead of tokio's per-chunk `spawn_blocking` file writes.
+fn local_writer_thread_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LANCE_LOCAL_WRITER_THREAD").is_ok_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+enum LocalFileSink {
+    Tokio(tokio::io::BufWriter<tokio::fs::File>),
+    Threaded(Box<ThreadedFile>),
+}
+
+impl LocalFileSink {
+    fn new(file: tokio::fs::File) -> Self {
+        if local_writer_thread_enabled() {
+            match file.try_into_std() {
+                Ok(std_file) => return Self::Threaded(Box::new(ThreadedFile::new(std_file))),
+                Err(file) => {
+                    return Self::Tokio(tokio::io::BufWriter::with_capacity(
+                        LOCAL_WRITER_BUFFER_CAPACITY,
+                        file,
+                    ));
+                }
+            }
+        }
+        Self::Tokio(tokio::io::BufWriter::with_capacity(
+            LOCAL_WRITER_BUFFER_CAPACITY,
+            file,
+        ))
+    }
+
+    /// The underlying file once the sink has been shut down.
+    fn into_inner(self) -> tokio::fs::File {
+        match self {
+            Self::Tokio(w) => w.into_inner(),
+            Self::Threaded(t) => tokio::fs::File::from_std(
+                t.finished
+                    .expect("threaded writer file is returned at shutdown"),
+            ),
+        }
+    }
+}
+
+impl AsyncWrite for LocalFileSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_write(cx, buf),
+            Self::Threaded(t) => t.poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Self::Threaded(t) => {
+                let first = bufs
+                    .iter()
+                    .find(|b| !b.is_empty())
+                    .map_or(&[][..], |b| &**b);
+                t.poll_write(cx, first)
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tokio(w) => w.is_write_vectored(),
+            Self::Threaded(_) => false,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_flush(cx),
+            Self::Threaded(t) => t.poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_shutdown(cx),
+            Self::Threaded(t) => t.poll_shutdown(cx),
+        }
+    }
+}
+
+static LW_WRITE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LW_WRITE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LW_WRITE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes buffers to a file on a dedicated thread, so the async caller only copies each
+/// buffer into a recycled `Vec` and sends it through a bounded channel.
+struct ThreadedFile {
+    tx: tokio_util::sync::PollSender<Vec<u8>>,
+    pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+    buf: Vec<u8>,
+    done: Option<tokio::sync::oneshot::Receiver<std::fs::File>>,
+    finished: Option<std::fs::File>,
+}
+
+const THREADED_CHANNEL_DEPTH: usize = 8;
+
+impl ThreadedFile {
+    fn new(file: std::fs::File) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(THREADED_CHANNEL_DEPTH);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let error: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let (thread_pool, thread_error) = (pool.clone(), error.clone());
+        std::thread::Builder::new()
+            .name("lance-local-writer".into())
+            .spawn(move || {
+                use std::io::Write;
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut file = file;
+                let mut failed = false;
+                while let Some(mut chunk) = rx.blocking_recv() {
+                    if !failed {
+                        let start = std::time::Instant::now();
+                        if let Err(e) = file.write_all(&chunk) {
+                            *thread_error.lock().unwrap() = Some(e.to_string());
+                            failed = true;
+                        }
+                        LW_WRITE_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+                        LW_WRITE_BYTES.fetch_add(chunk.len() as u64, Relaxed);
+                        let calls = LW_WRITE_CALLS.fetch_add(1, Relaxed) + 1;
+                        if calls % 8192 == 0 {
+                            eprintln!(
+                                "LWSTAT writes={calls} gib={:.1} write_s={:.1}",
+                                LW_WRITE_BYTES.load(Relaxed) as f64 / (1u64 << 30) as f64,
+                                LW_WRITE_NS.load(Relaxed) as f64 / 1e9
+                            );
+                        }
+                    }
+                    chunk.clear();
+                    let mut pool = thread_pool.lock().unwrap();
+                    if pool.len() < 2 * THREADED_CHANNEL_DEPTH {
+                        pool.push(chunk);
+                    }
+                }
+                let _ = done_tx.send(file);
+            })
+            .expect("failed to spawn lance-local-writer thread");
+        Self {
+            tx: tokio_util::sync::PollSender::new(tx),
+            pool,
+            error,
+            buf: Vec::new(),
+            done: Some(done_rx),
+            finished: None,
+        }
+    }
+
+    fn check_error(&self) -> io::Result<()> {
+        match self.error.lock().unwrap().as_ref() {
+            Some(msg) => Err(io::Error::other(msg.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn take_vec(&self) -> Vec<u8> {
+        self.pool.lock().unwrap().pop().unwrap_or_default()
+    }
+
+    /// Sends the coalescing buffer to the writer thread.
+    fn poll_send_buf(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.check_error()?;
+        if self.buf.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        match self.tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => {
+                return Poll::Ready(Err(self
+                    .check_error()
+                    .err()
+                    .unwrap_or_else(|| io::Error::other("local writer thread stopped"))));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        let next = self.take_vec();
+        let chunk = std::mem::replace(&mut self.buf, next);
+        self.tx
+            .send_item(chunk)
+            .map_err(|_| io::Error::other("local writer thread stopped"))?;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.buf.len() >= LOCAL_WRITER_BUFFER_CAPACITY
+            || data.len() >= LOCAL_WRITER_BUFFER_CAPACITY
+        {
+            match self.poll_send_buf(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        self.buf.extend_from_slice(data);
+        if data.len() >= LOCAL_WRITER_BUFFER_CAPACITY {
+            // Large writes go out as their own chunk. The channel slot was reserved by
+            // the send above only if the buffer was non-empty, so reserve here as needed.
+            match self.poll_send_buf(cx) {
+                Poll::Pending => {
+                    // The data is already copied into `buf`; report it as accepted and let
+                    // the next call or flush send it.
+                    return Poll::Ready(Ok(data.len()));
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_send_buf(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_send_buf(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        self.tx.close();
+        if let Some(done) = self.done.as_mut() {
+            match Pin::new(done).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(file)) => {
+                    self.finished = Some(file);
+                    self.done = None;
+                }
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(Err(io::Error::other("local writer thread panicked")));
+                }
+            }
+        }
+        Poll::Ready(self.check_error())
+    }
+}
+
 impl LocalWriter {
     pub fn new(
         file: tokio::fs::File,
@@ -1145,7 +1406,7 @@ impl LocalWriter {
             path,
             fsync: false,
             state: LocalWriteState::Writing(Box::new(WritingState {
-                writer: tokio::io::BufWriter::with_capacity(LOCAL_WRITER_BUFFER_CAPACITY, file),
+                writer: LocalFileSink::new(file),
                 cursor: 0,
                 temp_path,
                 metrics: io_tracker.begin_io("put"),

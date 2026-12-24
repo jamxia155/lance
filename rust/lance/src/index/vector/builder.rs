@@ -382,11 +382,20 @@ fn fresh_partition_build_limits_for_limit(
 }
 
 fn fresh_partition_build_limits(is_hnsw: bool) -> FreshPartitionBuildLimits {
-    fresh_partition_build_limits_for_limit(
+    let mut limits = fresh_partition_build_limits_for_limit(
         lance_core::memory::cgroup_memory_limit_bytes(),
         is_hnsw,
         get_num_compute_intensive_cpus(),
-    )
+    );
+    // Experiment knob: decoded-byte admission budget for partition builds.
+    if let Some(bytes) = std::env::var("LANCE_PARTITION_BUILD_BUDGET_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+    {
+        limits.decoded_budget_bytes = bytes;
+    }
+    limits
 }
 
 /// Build a new centroid array that incorporates the results of partition splits.
@@ -1812,6 +1821,55 @@ fn effective_target_partition_size<S: IvfSubIndex, Q: Quantization>(
     }
 }
 
+/// Experiment counters for the merge read path (nanoseconds / counts), printed to stderr.
+mod mstat {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+    pub static READ_NS: AtomicU64 = AtomicU64::new(0);
+    pub static DRAIN_NS: AtomicU64 = AtomicU64::new(0);
+    pub static CPU_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static BUILD_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LOOP_NS: [AtomicU64; 5] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    pub static WINDOWS: AtomicU64 = AtomicU64::new(0);
+    pub static PARTS: AtomicU64 = AtomicU64::new(0);
+    pub static BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+    pub static MAX_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+    pub static BUILD_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+    pub static MAX_BUILD_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+    pub fn add(c: &AtomicU64, t: Instant) {
+        c.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+    pub fn enter(cur: &AtomicU64, max: &AtomicU64) {
+        let v = cur.fetch_add(1, Relaxed) + 1;
+        max.fetch_max(v, Relaxed);
+    }
+    pub fn leave(cur: &AtomicU64) {
+        cur.fetch_sub(1, Relaxed);
+    }
+    pub fn report(tag: &str) {
+        let g = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
+        eprintln!(
+            "MSTAT {tag} windows={} parts={} bytes={:.2}GiB read_s={:.1} drain_s={:.1} cpu_wait_s={:.1} build_s={:.1} max_inflight_windows={} max_inflight_builds={}",
+            WINDOWS.load(Relaxed),
+            PARTS.load(Relaxed),
+            BYTES.load(Relaxed) as f64 / (1u64 << 30) as f64,
+            g(&READ_NS),
+            g(&DRAIN_NS),
+            g(&CPU_WAIT_NS),
+            g(&BUILD_NS),
+            MAX_INFLIGHT.load(Relaxed),
+            MAX_BUILD_INFLIGHT.load(Relaxed)
+        );
+    }
+}
+
 type OversizedPartitionStreamFn =
     Arc<dyn Fn(Arc<dyn ShuffleReader>, usize) -> streaming::StreamPartitionWriterFn + Send + Sync>;
 
@@ -1895,12 +1953,16 @@ fn build_fresh_partitions_windowed(
             let job = WeightedJob::with_permit(
                 plan.estimated_decoded_bytes,
                 move |mut admission| async move {
+                    mstat::enter(&mstat::INFLIGHT, &mstat::MAX_INFLIGHT);
+                    let t_read = std::time::Instant::now();
                     let mut window = reader
                         .read_partition_window(
                             planned_range.start,
                             limits.window_bytes,
                         )
                         .await?;
+                    mstat::add(&mstat::READ_NS, t_read);
+                    let t_drain = std::time::Instant::now();
                     if window.partition_range != planned_range
                         || window.partitions.len() != planned_range.len()
                     {
@@ -1970,6 +2032,14 @@ fn build_fresh_partitions_windowed(
                             loss,
                         });
                     }
+                    mstat::add(&mstat::DRAIN_NS, t_drain);
+                    mstat::leave(&mstat::INFLIGHT);
+                    let n = mstat::WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    mstat::PARTS.fetch_add(inputs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    mstat::BYTES.fetch_add(decoded_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                    if n % 200 == 0 {
+                        mstat::report("progress");
+                    }
                     admission.reconcile(decoded_bytes);
 
                     // Multiple windows each own a small FIFO entry budget so a
@@ -1985,15 +2055,21 @@ fn build_fresh_partitions_windowed(
                             async move {
                                 let partition_id = input.partition_id;
                                 let loss = input.loss;
+                                let t_wait = std::time::Instant::now();
                                 let _cpu_permit =
                                     cpu_permits.acquire_owned().await.map_err(|_| {
                                         Error::internal(
                                             "partition build CPU semaphore was closed",
                                         )
                                     })?;
+                                mstat::add(&mstat::CPU_WAIT_NS, t_wait);
+                                mstat::enter(&mstat::BUILD_INFLIGHT, &mstat::MAX_BUILD_INFLIGHT);
+                                let t_build = std::time::Instant::now();
                                 let built =
                                     spawn_cpu(move || build_partition(partition_id, input.batches, loss, Vec::new()))
                                 .await?;
+                                mstat::add(&mstat::BUILD_NS, t_build);
+                                mstat::leave(&mstat::BUILD_INFLIGHT);
                                 Ok::<_, Error>((
                                     PartitionBuildResult::built(partition_id, built),
                                     entry_permit,
@@ -2266,7 +2342,13 @@ async fn merge_partitions(
     let mut ordered_results = OrderedPartitionResults::new(num_partitions);
     let mut total_loss = 0.0;
     log::info!("merging {} partitions", num_partitions);
-    while let Some(result) = build_stream.try_next().await? {
+    let mut ms_wait = std::time::Duration::ZERO;
+    let t_loop_total = std::time::Instant::now();
+    loop {
+        let t_next = std::time::Instant::now();
+        let next = build_stream.try_next().await?;
+        ms_wait += t_next.elapsed();
+        let Some(result) = next else { break };
         let partition_id = result.value.partition_id;
         ordered_results.push(partition_id, result)?;
 
@@ -2277,9 +2359,11 @@ async fn merge_partitions(
                 entry_permit: _entry_permit,
             } = result;
             let completed_partitions = partition_id + 1;
+            let t_prog = std::time::Instant::now();
             progress
                 .stage_progress("merge_partitions", completed_partitions as u64)
                 .await?;
+            mstat::add(&mstat::LOOP_NS[0], t_prog);
             let part = match payload {
                 PartitionBuildPayload::Built(part) => part,
                 PartitionBuildPayload::Streamed(stream_fn) => {
@@ -2375,6 +2459,7 @@ async fn merge_partitions(
                         if colocate_partition_pages && batch.num_rows() > 0 {
                             writer.prepare_for_flush();
                         }
+                        let t_w = std::time::Instant::now();
                         if write_pipeline_depth == 0 {
                             writer.write_batch(&batch).await?;
                         } else {
@@ -2382,6 +2467,7 @@ async fn merge_partitions(
                                 .write_batch_deferred(&batch, write_pipeline_depth)
                                 .await?;
                         }
+                        mstat::add(&mstat::LOOP_NS[1], t_w);
                         storage_ivf.add_partition(batch.num_rows() as u32);
                     }
                 }
@@ -2391,7 +2477,9 @@ async fn merge_partitions(
                 index_ivf.add_partition(0);
                 partition_index_metadata.push(empty_partition_metadata.clone());
             } else {
+                let t_i = std::time::Instant::now();
                 index_writer.write_batch(&index_batch).await?;
+                mstat::add(&mstat::LOOP_NS[2], t_i);
                 index_ivf.add_partition(index_batch.num_rows() as u32);
                 partition_index_metadata.push(
                     index_batch
@@ -2405,7 +2493,9 @@ async fn merge_partitions(
         }
     }
 
+    mstat::add(&mstat::LOOP_NS[3], t_loop_total);
     ordered_results.finish()?;
+    let t_fin = std::time::Instant::now();
 
     if let Some(shuffle_loss) = shuffle_loss {
         if let Some(loss) = shuffle_loss {
@@ -2498,8 +2588,26 @@ async fn merge_partitions(
 
     let storage_result = storage_writer.finish_with_metadata_size().await?;
     let index_result = index_writer.finish_with_metadata_size().await?;
+    mstat::add(&mstat::LOOP_NS[4], t_fin);
 
     log::info!("merging {} partitions done", ivf.num_partitions());
+    eprintln!(
+        "MSTAT merge_blocked_on_build_stream_s={:.1}",
+        ms_wait.as_secs_f64()
+    );
+    {
+        let g =
+            |i: usize| mstat::LOOP_NS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+        eprintln!(
+            "MSTAT loop: progress_cb_s={:.1} storage_write_s={:.1} index_write_s={:.1} total_loop_s={:.1} finish_s={:.1}",
+            g(0),
+            g(1),
+            g(2),
+            g(3),
+            g(4)
+        );
+    }
+    mstat::report("final");
 
     Ok(vec![
         IndexFile {

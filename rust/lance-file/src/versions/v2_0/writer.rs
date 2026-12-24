@@ -291,12 +291,23 @@ impl Writer {
         // Dropping them on the first error would detach that work. Stop writes
         // after failure but retain and drain every accepted encoder join.
         let mut first_error = None;
-        while let Some(encoding_task) = encoding_tasks.next().await {
+        loop {
+            let t_enc = std::time::Instant::now();
+            let Some(encoding_task) = encoding_tasks.next().await else {
+                break;
+            };
+            wstat::add(&wstat::ENCWAIT_NS, t_enc);
             if first_error.is_some() {
                 continue;
             }
+            let t_pg = std::time::Instant::now();
             let result = match encoding_task {
-                Ok(page) => self.write_page(page).await,
+                Ok(page) => {
+                    let r = self.write_page(page).await;
+                    wstat::add(&wstat::WRITEPAGE_NS, t_pg);
+                    wstat::PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    r
+                }
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
@@ -311,7 +322,9 @@ impl Writer {
         // the shutdown happens to poll the writer next. It does not wait for
         // in-flight uploads: those are spawned tasks the runtime drives on its
         // own, and blocking on them would stall the next batch behind them.
+        let t_fl = std::time::Instant::now();
         self.writer.flush().await?;
+        wstat::add(&wstat::FLUSH_NS, t_fl);
         Ok(())
     }
 
@@ -502,6 +515,7 @@ impl Writer {
         self.ensure_usable()?;
         self.ensure_initialized(batch)?;
         let pages_pending = !self.pending.is_empty();
+        let t_sched = std::time::Instant::now();
         let scheduled = match self.schedule_batch(batch, pages_pending).await {
             Ok(scheduled) => scheduled,
             Err(err) => {
@@ -511,10 +525,13 @@ impl Writer {
                 return Err(err);
             }
         };
+        wstat::add(&wstat::SCHED_NS, t_sched);
         if let Some(tasks) = scheduled {
             self.pending.push_back(tasks);
         }
-        self.write_pending_beyond(max_pending).await
+        let r = self.write_pending_beyond(max_pending).await;
+        wstat::tick();
+        r
     }
 
     /// Write any pending batches before another writer operation.
@@ -546,7 +563,10 @@ impl Writer {
             let Some(tasks) = self.pending.pop_front() else {
                 break;
             };
-            if let Err(err) = self.write_pages(tasks).await {
+            let t_wp = std::time::Instant::now();
+            let wr = self.write_pages(tasks).await;
+            wstat::add(&wstat::PAGES_NS, t_wp);
+            if let Err(err) = wr {
                 // The file now lacks these pages and the ones still pending.
                 self.failed = true;
                 drain_pending_encodes(&mut self.pending).await;
@@ -1111,5 +1131,35 @@ mod tests {
             writer.write_pages(tasks).await
         })
         .await;
+    }
+}
+
+/// Experiment counters for the deferred write path.
+mod wstat {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static SCHED_NS: AtomicU64 = AtomicU64::new(0);
+    pub static PAGES_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ENCWAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static WRITEPAGE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static FLUSH_NS: AtomicU64 = AtomicU64::new(0);
+    pub static PAGES: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    pub fn add(c: &AtomicU64, t: std::time::Instant) {
+        c.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+    pub fn tick() {
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if n % 4096 == 0 {
+            let g = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
+            eprintln!(
+                "WSTAT calls={n} pages={} schedule_s={:.1} write_pages_s={:.1} (encode_wait_s={:.1} write_page_s={:.1} flush_s={:.1})",
+                PAGES.load(Relaxed),
+                g(&SCHED_NS),
+                g(&PAGES_NS),
+                g(&ENCWAIT_NS),
+                g(&WRITEPAGE_NS),
+                g(&FLUSH_NS)
+            );
+        }
     }
 }

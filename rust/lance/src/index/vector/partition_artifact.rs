@@ -42,6 +42,20 @@ const MANIFEST_FILE: &str = "manifest.json";
 const BUCKET_DIR: &str = "partitions";
 /// Limit the number of bucket files and the number of partially filled buffers.
 const MAX_BUCKETS: usize = 256;
+
+/// Experiment knob: positive integer from the environment, else `default`.
+fn positive_env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+/// Upper bound on bucket files, `LANCE_PARTITION_ARTIFACT_BUCKETS` (default 256).
+fn max_buckets() -> usize {
+    positive_env_usize("LANCE_PARTITION_ARTIFACT_BUCKETS", MAX_BUCKETS)
+}
 /// Sort and encode bucket batches at this size without buffering entire partitions.
 const BUCKET_BUFFER_ROWS: usize = 32 * 1024;
 /// Enough workers to overlap writes with the producer and with each other on local disks.
@@ -208,7 +222,7 @@ impl PartitionArtifactBuilder {
                 true,
             ),
         ]));
-        let num_buckets = num_partitions.min(MAX_BUCKETS);
+        let num_buckets = num_partitions.min(max_buckets());
         Ok(Self {
             context: Arc::new(WriteContext {
                 store,
@@ -288,7 +302,7 @@ impl PartitionArtifactBuilder {
         }
         let context = Arc::get_mut(&mut self.context)
             .ok_or_else(|| Error::internal("artifact writer context is not exclusive"))?;
-        let num_buckets = context.num_partitions.min(MAX_BUCKETS);
+        let num_buckets = context.num_partitions.min(max_buckets());
         let partitions_per_bucket = context.num_partitions / num_buckets;
         let wider_buckets = context.num_partitions % num_buckets;
         let row_bytes = size_of::<u64>() + size_of::<u32>() + context.code_width as usize;
@@ -868,10 +882,43 @@ impl PartitionArtifactShuffleReader {
             });
         }
 
+        {
+            let mut n: Vec<u64> = partitions.iter().map(|p| p.ranges.len() as u64).collect();
+            let mut bytes: Vec<u64> = partitions
+                .iter()
+                .flat_map(|p| p.ranges.iter().map(|r| r.end - r.start))
+                .collect();
+            n.sort_unstable();
+            bytes.sort_unstable();
+            let total_ranges: u64 = n.iter().sum();
+            let total_rows: u64 = bytes.iter().sum();
+            let q = |v: &Vec<u64>, f: f64| {
+                v.get(((v.len() as f64 * f) as usize).min(v.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            eprintln!(
+                "MSTAT artifact partitions={} ranges={} rows={} ranges/part mean={:.1} p50={} p99={} max={} rows/range mean={:.0} p50={} p99={}",
+                partitions.len(),
+                total_ranges,
+                total_rows,
+                total_ranges as f64 / partitions.len().max(1) as f64,
+                q(&n, 0.5),
+                q(&n, 0.99),
+                n.last().copied().unwrap_or(0),
+                total_rows as f64 / total_ranges.max(1) as f64,
+                q(&bytes, 0.5),
+                q(&bytes, 0.99)
+            );
+        }
         // Artifact windows already have their own decoded-memory admission. Use
         // provider defaults so tuning whole-table scan concurrency cannot grow
         // the artifact scheduler's I/O queue or read-ahead budget.
-        let io_capacity = store.default_io_parallelism();
+        // `LANCE_PARTITION_ARTIFACT_IO_PARALLELISM` overrides this for experiments.
+        let io_capacity = positive_env_usize(
+            "LANCE_PARTITION_ARTIFACT_IO_PARALLELISM",
+            store.default_io_parallelism(),
+        );
         let slots = u32::try_from(io_capacity)
             .ok()
             .and_then(NonZeroU32::new)

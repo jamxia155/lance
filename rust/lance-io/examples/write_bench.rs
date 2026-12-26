@@ -4,8 +4,11 @@
 #![allow(clippy::print_stdout)]
 
 //! Experiment: write N GiB of fixed-size buffers through the real `LocalWriter`.
-//! usage: write_bench <dir> <total_gib> <chunk_mib>   (set LANCE_LOCAL_WRITER_THREAD=1 for the threaded sink)
-use lance_io::storage::{Path, Storage};
+//! usage: write_bench <dir> <total_gib> <chunk_mib>   [threaded]   (pass `threaded` to use the dedicated-thread sink)
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 use lance_io::traits::Writer;
 use tokio::io::AsyncWriteExt;
 
@@ -60,8 +63,18 @@ async fn main() {
         let _ = std::fs::remove_file(&file);
         return;
     }
-    let store = Storage::local();
-    let path = Path::from(format!("{}/write_bench.bin", dir.trim_start_matches('/')));
+    let threaded = args.get(4).is_some_and(|a| a == "threaded");
+    let params = StorageParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([("local_writer_thread".to_owned(), threaded.to_string())]),
+        ))),
+        ..Default::default()
+    };
+    let uri = format!("file:///{}/write_bench.bin", dir.trim_start_matches('/'));
+    let (store, path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &params)
+            .await
+            .unwrap();
     let mut w = store.create(&path).await.unwrap();
     let buf = vec![0x5au8; chunk];
     let start = std::time::Instant::now();
@@ -75,7 +88,7 @@ async fn main() {
     let t = start.elapsed();
     println!(
         "threaded={} wrote {} GiB: loop {:.1}s ({:.2} GiB/s), with shutdown {:.1}s ({:.2} GiB/s)",
-        std::env::var("LANCE_LOCAL_WRITER_THREAD").is_ok(),
+        threaded,
         total >> 30,
         t_loop.as_secs_f64(),
         (total >> 30) as f64 / t_loop.as_secs_f64(),

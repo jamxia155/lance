@@ -70,8 +70,8 @@ pub struct BackendConfig {
     pub list_is_lexically_ordered: bool,
     pub(crate) local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     pub(crate) local_fsync: bool,
-    /// Per-store override of `LANCE_LOCAL_WRITER_THREAD`; `None` defers to the environment.
-    pub(crate) local_writer_thread: Option<bool>,
+    /// Whether local writers hand buffers to a dedicated thread (`local_writer_thread` option).
+    pub(crate) local_writer_thread: bool,
     pub(crate) direct_local_io: bool,
     pub(crate) local_io: LocalIo,
     /// Whether this backend exposes local directory semantics.
@@ -111,7 +111,7 @@ impl BackendConfig {
             list_is_lexically_ordered: false,
             local_dir_operations: None,
             local_fsync: false,
-            local_writer_thread: None,
+            local_writer_thread: false,
             direct_local_io: false,
             local_io: LocalIo::Backend,
             is_local: false,

@@ -503,8 +503,8 @@ pub struct Storage {
     directory_backend: Option<Arc<dyn StorageBackend>>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
-    // Per-store override of `LANCE_LOCAL_WRITER_THREAD`; `None` defers to the environment.
-    local_writer_thread: Option<bool>,
+    // Whether local writers hand buffers to a dedicated thread (`local_writer_thread` option).
+    local_writer_thread: bool,
     direct_local_io: bool,
     local_io: LocalIo,
     is_local: bool,
@@ -2464,8 +2464,7 @@ impl Storage {
                     path.clone(),
                     temp_path,
                     Arc::new(self.io_tracker.clone()),
-                    self.local_writer_thread
-                        .unwrap_or_else(crate::object_writer::local_writer_thread_enabled),
+                    self.local_writer_thread,
                 )
                 .with_fsync(local_fsync),
             ))
@@ -3802,22 +3801,17 @@ impl StorageOptions {
     }
 
     fn local_bool(&self, option: &str) -> LanceResult<bool> {
-        Ok(self.local_bool_opt(option)?.unwrap_or(false))
-    }
-
-    /// Like `local_bool`, but distinguishes an absent option (`None`) from an explicit `false`.
-    fn local_bool_opt(&self, option: &str) -> LanceResult<Option<bool>> {
         let Some((_, value)) = self
             .0
             .iter()
             .filter(|(key, _)| key.eq_ignore_ascii_case(option))
             .min_by_key(|(key, _)| (key.as_str() != option, key.as_str()))
         else {
-            return Ok(None);
+            return Ok(false);
         };
         match value.trim().to_ascii_lowercase().as_str() {
-            "true" => Ok(Some(true)),
-            "false" => Ok(Some(false)),
+            "true" => Ok(true),
+            "false" => Ok(false),
             _ => Err(LanceError::invalid_input(format!(
                 "storage option {option} must be `true` or `false`, got `{value}`"
             ))),

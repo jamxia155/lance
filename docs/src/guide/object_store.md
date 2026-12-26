@@ -221,10 +221,7 @@ it is a store setting, not a dataset property. Only `"true"` and `"false"` are a
 
 Set `local_writer_thread` to `"true"` to write local files from a dedicated
 thread instead of tokio's per-write blocking tasks. This is much faster for
-large sequential writes. When the option is absent, the process-wide
-`LANCE_LOCAL_WRITER_THREAD` environment variable decides, and the default is off.
-An explicit `"false"` turns the thread off for that store even if the
-environment variable is set. Only `"true"` and `"false"` are accepted.
+large sequential writes. The default is `"false"`. Only `"true"` and `"false"` are accepted.
 
 With the thread enabled, `flush` only means the data is queued, and a write
 error can surface on a later write, flush or shutdown. Files are published only

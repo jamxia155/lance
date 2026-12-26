@@ -1057,9 +1057,8 @@ pub use staged::StagedLocalOutput;
 
 /// Writes to a local file, staged and then persisted on [`Writer::shutdown`].
 ///
-/// By default writes go through `tokio::fs::File`. Setting `LANCE_LOCAL_WRITER_THREAD=1` in the
-/// process environment before the first `LocalWriter` is created switches to a dedicated
-/// writer thread, which is much faster for large sequential writes.
+/// By default writes go through `tokio::fs::File`. The `local_writer_thread` storage option
+/// switches to a dedicated writer thread, which is much faster for large sequential writes.
 ///
 /// # Completion and error timing with the writer thread
 ///
@@ -1155,15 +1154,6 @@ struct WritingState {
 /// Buffer capacity for [`LocalWriter`] to coalesce small writes and 64-byte
 /// alignment padding into fewer `spawn_blocking` `write(2)` syscalls.
 const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
-
-/// Experiment: `LANCE_LOCAL_WRITER_THREAD=1` hands buffers to a dedicated thread that issues the
-/// `write(2)` calls, instead of tokio's per-chunk `spawn_blocking` file writes.
-pub(crate) fn local_writer_thread_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("LANCE_LOCAL_WRITER_THREAD").is_ok_and(|v| v != "0" && !v.is_empty())
-    })
-}
 
 /// Locks a mutex, ignoring poisoning: the guarded data is plain state that stays valid even if
 /// a holder panicked.
@@ -1431,13 +1421,7 @@ impl LocalWriter {
         temp_path: tempfile::TempPath,
         io_tracker: Arc<IOTracker>,
     ) -> Self {
-        Self::new_with_thread(
-            file,
-            path,
-            temp_path,
-            io_tracker,
-            local_writer_thread_enabled(),
-        )
+        Self::new_with_thread(file, path, temp_path, io_tracker, false)
     }
 
     pub(crate) fn new_with_thread(

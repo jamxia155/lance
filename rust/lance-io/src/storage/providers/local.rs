@@ -226,7 +226,7 @@ impl StorageProvider for FileStoreProvider {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
         let local_fsync = storage_options.local_bool("local_fsync")?;
-        let local_writer_thread = storage_options.local_bool_opt("local_writer_thread")?;
+        let local_writer_thread = storage_options.local_bool("local_writer_thread")?;
         let external_tag_coordination =
             storage_options.local_bool("local_tag_external_coordination")?;
 
@@ -362,11 +362,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_local_writer_thread_storage_option() {
-        for (value, expected) in [
-            (None, None),
-            (Some("true"), Some(true)),
-            (Some("FALSE"), Some(false)),
-        ] {
+        for (value, expected) in [(None, false), (Some("true"), true), (Some("FALSE"), false)] {
             let options: HashMap<String, String> = value
                 .map(|v| HashMap::from([("local_writer_thread".to_owned(), v.to_owned())]))
                 .unwrap_or_default();

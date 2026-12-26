@@ -1055,6 +1055,24 @@ impl Writer for ObjectWriter {
 mod staged;
 pub use staged::StagedLocalOutput;
 
+/// Writes to a local file, staged and then persisted on [`Writer::shutdown`].
+///
+/// By default writes go through `tokio::fs::File`. Setting `LANCE_LOCAL_WRITER_THREAD=1` in the
+/// process environment before the first `LocalWriter` is created switches to a dedicated
+/// writer thread, which is much faster for large sequential writes.
+///
+/// # Completion and error timing with the writer thread
+///
+/// With the writer thread enabled, `poll_flush` (and so `flush().await`) only means the data has
+/// been queued for the thread, not that it has been written. A write error can therefore be
+/// reported by a later `write`, `flush` or `shutdown` rather than by the call that queued the
+/// data. The file is published only after `shutdown` has waited for the thread and synced, so
+/// callers that finish with `Writer::shutdown` (as Lance's file writers, the Python writer's
+/// `finish` and the Java writer's `close` all do) need no changes. Code that treats a successful
+/// `flush` as proof the data reached the file must call `shutdown` to learn of failures.
+///
+/// Memory held per writer is bounded by the channel depth times the size of the caller's
+/// writes, plus at most 16 MiB of recycled buffers.
 pub struct LocalWriter {
     path: Path,
     state: LocalWriteState,
@@ -1251,6 +1269,10 @@ impl AsyncWrite for LocalFileSink {
 /// buffers this bounds the memory held by a writer to a few multiples of the chunk size.
 const THREADED_CHANNEL_DEPTH: usize = 8;
 
+/// Upper bound on the total capacity of buffers kept for reuse by one writer. Buffers beyond
+/// it are freed, so a large caller write cannot leave its allocation pinned after it drains.
+const THREADED_MAX_POOLED_BYTES: usize = 16 * 1024 * 1024;
+
 /// A write failure recorded by the writer thread. `io::Error` is not `Clone`, so keep the kind
 /// and message and rebuild an error for every later call.
 type ThreadError = Option<(io::ErrorKind, String)>;
@@ -1296,7 +1318,10 @@ impl ThreadedFile {
                     }
                     chunk.clear();
                     let mut pool = lock_ignore_poison(&thread_pool);
-                    if pool.len() < 2 * THREADED_CHANNEL_DEPTH {
+                    let pooled: usize = pool.iter().map(Vec::capacity).sum();
+                    if pool.len() < 2 * THREADED_CHANNEL_DEPTH
+                        && pooled + chunk.capacity() <= THREADED_MAX_POOLED_BYTES
+                    {
                         pool.push(chunk);
                     }
                 }
@@ -3120,6 +3145,35 @@ mod tests {
         }
         Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(std::fs::read(&final_path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_local_writer_thread_bounds_recycled_buffers() {
+        let mut sink = ThreadedFile::new(tempfile::tempfile().unwrap())
+            .ok()
+            .unwrap();
+        // One caller write far larger than the pool cap, then more small ones.
+        let big = vec![0x5a_u8; 32 * 1024 * 1024];
+        std::future::poll_fn(|cx| sink.poll_write(cx, &big))
+            .await
+            .unwrap();
+        for _ in 0..64 {
+            let small = vec![1_u8; LOCAL_WRITER_BUFFER_CAPACITY];
+            std::future::poll_fn(|cx| sink.poll_write(cx, &small))
+                .await
+                .unwrap();
+        }
+        std::future::poll_fn(|cx| sink.poll_shutdown(cx))
+            .await
+            .unwrap();
+        let retained: usize = lock_ignore_poison(&sink.pool)
+            .iter()
+            .map(Vec::capacity)
+            .sum();
+        assert!(
+            retained <= THREADED_MAX_POOLED_BYTES,
+            "retained {retained} bytes"
+        );
     }
 
     #[tokio::test]

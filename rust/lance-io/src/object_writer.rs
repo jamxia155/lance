@@ -1158,7 +1158,7 @@ const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
 
 /// Experiment: `LANCE_LOCAL_WRITER_THREAD=1` hands buffers to a dedicated thread that issues the
 /// `write(2)` calls, instead of tokio's per-chunk `spawn_blocking` file writes.
-fn local_writer_thread_enabled() -> bool {
+pub(crate) fn local_writer_thread_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("LANCE_LOCAL_WRITER_THREAD").is_ok_and(|v| v != "0" && !v.is_empty())
@@ -1440,7 +1440,7 @@ impl LocalWriter {
         )
     }
 
-    fn new_with_thread(
+    pub(crate) fn new_with_thread(
         file: tokio::fs::File,
         path: Path,
         temp_path: tempfile::TempPath,

@@ -227,9 +227,7 @@ With the thread enabled, `flush` only means the data is queued, and a write
 error can surface on a later write, flush or shutdown. Files are published only
 after shutdown has waited for the thread, so writers that finish normally are
 unaffected. Each writer also holds up to a few multiples of its write size in
-queued buffers, plus recycled buffers. The first recycled buffer is kept at any size,
-since a chunk that large was already allocated. Further ones are kept only while
-their total stays within 64 MiB (two pages of the default maximum size).
+queued chunks, plus the one being filled and the one being written.
 
 ### Bulk copy strategy
 

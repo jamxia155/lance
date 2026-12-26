@@ -1071,8 +1071,8 @@ pub use staged::StagedLocalOutput;
 /// `flush` as proof the data reached the file must call `shutdown` to learn of failures.
 ///
 /// Memory held per writer is bounded by the channel depth times the size of the caller's
-/// writes, plus recycled buffers. The first recycled buffer is kept at any size, since a chunk
-/// that large was already allocated; further ones only while the total stays within 64 MiB.
+/// writes, plus the chunk being filled and the one being written. Each chunk is a fresh
+/// allocation that is freed once written, so an idle writer holds nothing beyond that.
 pub struct LocalWriter {
     path: Path,
     state: LocalWriteState,
@@ -1256,43 +1256,17 @@ impl AsyncWrite for LocalFileSink {
     }
 }
 
-/// Number of chunks that may be queued for the writer thread. Together with the recycled
-/// buffers this bounds the memory held by a writer to a few multiples of the chunk size.
+/// Number of chunks that may be queued for the writer thread. Together with the chunk being
+/// filled and the one being written this bounds the memory held by a writer to a few multiples
+/// of the chunk size.
 const THREADED_CHANNEL_DEPTH: usize = 8;
-
-/// Upper bound on the total capacity of the buffers kept for reuse once the first one is held.
-///
-/// This is two pages of the default maximum page size (`MAX_PAGE_BYTES` in `lance-file`, 32 MiB),
-/// the largest single write the file writer normally produces. It is a fixed value because
-/// `lance-io` cannot see that crate or the per-writer overrides of the page size
-/// (`LANCE_FILE_WRITER_MAX_PAGE_BYTES`, `max_page_bytes`). With larger pages the first buffer is
-/// still kept, since it is exempt from this bound; only the second one may be freed.
-///
-/// The number of buffers needs no separate limit, as a writer allocates a new buffer only when
-/// every existing one is in flight, which is at most the channel depth plus the buffer being
-/// written and the one being filled.
-const THREADED_MAX_POOLED_BYTES: usize = 64 * 1024 * 1024;
-
-/// Whether the writer thread should keep `chunk` for reuse instead of freeing it.
-///
-/// The first buffer is always kept, at any size: a chunk of that size was already allocated for
-/// the caller's write, so keeping one adds nothing to the writer's peak memory and saves the
-/// next chunk an allocation. Further buffers are kept only while the total capacity stays within
-/// the bound. Capacity is what is counted, as that is the memory held.
-fn should_recycle(pool: &[Vec<u8>], chunk: &Vec<u8>) -> bool {
-    if pool.is_empty() {
-        return true;
-    }
-    let pooled: usize = pool.iter().map(Vec::capacity).sum();
-    pooled + chunk.capacity() <= THREADED_MAX_POOLED_BYTES
-}
 
 /// A write failure recorded by the writer thread. `io::Error` is not `Clone`, so keep the kind
 /// and message and rebuild an error for every later call.
 type ThreadError = Option<(io::ErrorKind, String)>;
 
 /// Writes buffers to a file on a dedicated thread, so the async caller only copies each
-/// buffer into a recycled `Vec` and sends it through a bounded channel.
+/// buffer into a `Vec` and sends it through a bounded channel.
 ///
 /// `poll_flush` only guarantees the data has been handed to the thread. `poll_shutdown` waits for
 /// the thread to write everything and return the file, so a later `sync_all` covers all data.
@@ -1300,7 +1274,6 @@ type ThreadError = Option<(io::ErrorKind, String)>;
 /// already queued, then exits and closes the file.
 struct ThreadedFile {
     tx: tokio_util::sync::PollSender<Vec<u8>>,
-    pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     error: Arc<std::sync::Mutex<ThreadError>>,
     buf: Vec<u8>,
     done: Option<tokio::sync::oneshot::Receiver<std::fs::File>>,
@@ -1316,24 +1289,18 @@ impl ThreadedFile {
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(THREADED_CHANNEL_DEPTH);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
         let error: Arc<std::sync::Mutex<ThreadError>> = Arc::default();
-        let (thread_pool, thread_error) = (pool.clone(), error.clone());
+        let thread_error = error.clone();
         let spawned = std::thread::Builder::new()
             .name("lance-local-writer".into())
             .spawn(move || {
                 use std::io::Write;
                 let mut file = file;
                 let mut failed = false;
-                while let Some(mut chunk) = rx.blocking_recv() {
+                while let Some(chunk) = rx.blocking_recv() {
                     if !failed && let Err(e) = file.write_all(&chunk) {
                         *lock_ignore_poison(&thread_error) = Some((e.kind(), e.to_string()));
                         failed = true;
-                    }
-                    chunk.clear();
-                    let mut pool = lock_ignore_poison(&thread_pool);
-                    if should_recycle(&pool, &chunk) {
-                        pool.push(chunk);
                     }
                 }
                 let _ = done_tx.send(file);
@@ -1344,7 +1311,6 @@ impl ThreadedFile {
         drop(spare);
         Ok(Self {
             tx: tokio_util::sync::PollSender::new(tx),
-            pool,
             error,
             buf: Vec::new(),
             done: Some(done_rx),
@@ -1357,10 +1323,6 @@ impl ThreadedFile {
             Some((kind, msg)) => Err(io::Error::new(*kind, msg.clone())),
             None => Ok(()),
         }
-    }
-
-    fn take_vec(&self) -> Vec<u8> {
-        lock_ignore_poison(&self.pool).pop().unwrap_or_default()
     }
 
     fn stopped_err(&self) -> io::Error {
@@ -1380,8 +1342,7 @@ impl ThreadedFile {
             Poll::Ready(Err(_)) => return Poll::Ready(Err(self.stopped_err())),
             Poll::Ready(Ok(())) => {}
         }
-        let next = self.take_vec();
-        let chunk = std::mem::replace(&mut self.buf, next);
+        let chunk = std::mem::take(&mut self.buf);
         if self.tx.send_item(chunk).is_err() {
             return Poll::Ready(Err(self.stopped_err()));
         }
@@ -3150,69 +3111,6 @@ mod tests {
         }
         Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(std::fs::read(&final_path).unwrap(), expected);
-    }
-
-    #[test]
-    fn test_should_recycle_rule() {
-        let mib = 1024 * 1024;
-        let buf = |n: usize| Vec::<u8>::with_capacity(n);
-
-        // The first buffer is always kept, whatever its size.
-        assert!(should_recycle(&[], &buf(256 * 1024)));
-        assert!(should_recycle(&[], &buf(128 * mib)));
-
-        // Further buffers are kept while the total stays within the byte bound: two maximum-size
-        // pages fit, a third does not.
-        assert!(should_recycle(&[buf(32 * mib)], &buf(32 * mib)));
-        assert!(!should_recycle(&[buf(32 * mib)], &buf(32 * mib + 1)));
-        assert!(!should_recycle(&[buf(32 * mib), buf(32 * mib)], &buf(1)));
-        // A burst of eight 8 MiB chunks is recycled in full.
-        let eight: Vec<Vec<u8>> = (0..7).map(|_| buf(8 * mib)).collect();
-        assert!(should_recycle(&eight, &buf(8 * mib)));
-        // A first buffer already above the bound blocks any second one.
-        assert!(!should_recycle(&[buf(128 * mib)], &buf(1)));
-    }
-
-    #[tokio::test]
-    async fn test_local_writer_thread_recycles_large_chunk_and_bounds_pool() {
-        let mut sink = ThreadedFile::new(tempfile::tempfile().unwrap())
-            .ok()
-            .unwrap();
-        // A chunk far above the byte bound is still kept once it drains.
-        let big = vec![0x5a_u8; 32 * 1024 * 1024];
-        std::future::poll_fn(|cx| sink.poll_write(cx, &big))
-            .await
-            .unwrap();
-        std::future::poll_fn(|cx| sink.poll_flush(cx))
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while lock_ignore_poison(&sink.pool).is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(lock_ignore_poison(&sink.pool)[0].capacity() >= big.len());
-
-        // Many more chunks never grow the pool past the byte bound (or the first buffer).
-        for _ in 0..64 {
-            let small = vec![1_u8; LOCAL_WRITER_BUFFER_CAPACITY];
-            std::future::poll_fn(|cx| sink.poll_write(cx, &small))
-                .await
-                .unwrap();
-        }
-        std::future::poll_fn(|cx| sink.poll_shutdown(cx))
-            .await
-            .unwrap();
-        let retained: usize = lock_ignore_poison(&sink.pool)
-            .iter()
-            .map(Vec::capacity)
-            .sum();
-        assert!(
-            retained <= THREADED_MAX_POOLED_BYTES.max(big.len()),
-            "retained {retained}"
-        );
     }
 
     #[tokio::test]

@@ -1071,7 +1071,8 @@ pub use staged::StagedLocalOutput;
 /// `flush` as proof the data reached the file must call `shutdown` to learn of failures.
 ///
 /// Memory held per writer is bounded by the channel depth times the size of the caller's
-/// writes, plus at most 16 MiB of recycled buffers.
+/// writes, plus recycled buffers. The first recycled buffer is kept at any size, since a chunk
+/// that large was already allocated; further ones only while the total stays within 64 MiB.
 pub struct LocalWriter {
     path: Path,
     state: LocalWriteState,
@@ -1259,9 +1260,32 @@ impl AsyncWrite for LocalFileSink {
 /// buffers this bounds the memory held by a writer to a few multiples of the chunk size.
 const THREADED_CHANNEL_DEPTH: usize = 8;
 
-/// Upper bound on the total capacity of buffers kept for reuse by one writer. Buffers beyond
-/// it are freed, so a large caller write cannot leave its allocation pinned after it drains.
-const THREADED_MAX_POOLED_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on the total capacity of the buffers kept for reuse once the first one is held.
+///
+/// This is two pages of the default maximum page size (`MAX_PAGE_BYTES` in `lance-file`, 32 MiB),
+/// the largest single write the file writer normally produces. It is a fixed value because
+/// `lance-io` cannot see that crate or the per-writer overrides of the page size
+/// (`LANCE_FILE_WRITER_MAX_PAGE_BYTES`, `max_page_bytes`). With larger pages the first buffer is
+/// still kept, since it is exempt from this bound; only the second one may be freed.
+///
+/// The number of buffers needs no separate limit, as a writer allocates a new buffer only when
+/// every existing one is in flight, which is at most the channel depth plus the buffer being
+/// written and the one being filled.
+const THREADED_MAX_POOLED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Whether the writer thread should keep `chunk` for reuse instead of freeing it.
+///
+/// The first buffer is always kept, at any size: a chunk of that size was already allocated for
+/// the caller's write, so keeping one adds nothing to the writer's peak memory and saves the
+/// next chunk an allocation. Further buffers are kept only while the total capacity stays within
+/// the bound. Capacity is what is counted, as that is the memory held.
+fn should_recycle(pool: &[Vec<u8>], chunk: &Vec<u8>) -> bool {
+    if pool.is_empty() {
+        return true;
+    }
+    let pooled: usize = pool.iter().map(Vec::capacity).sum();
+    pooled + chunk.capacity() <= THREADED_MAX_POOLED_BYTES
+}
 
 /// A write failure recorded by the writer thread. `io::Error` is not `Clone`, so keep the kind
 /// and message and rebuild an error for every later call.
@@ -1308,10 +1332,7 @@ impl ThreadedFile {
                     }
                     chunk.clear();
                     let mut pool = lock_ignore_poison(&thread_pool);
-                    let pooled: usize = pool.iter().map(Vec::capacity).sum();
-                    if pool.len() < 2 * THREADED_CHANNEL_DEPTH
-                        && pooled + chunk.capacity() <= THREADED_MAX_POOLED_BYTES
-                    {
+                    if should_recycle(&pool, &chunk) {
                         pool.push(chunk);
                     }
                 }
@@ -3131,16 +3152,50 @@ mod tests {
         assert_eq!(std::fs::read(&final_path).unwrap(), expected);
     }
 
+    #[test]
+    fn test_should_recycle_rule() {
+        let mib = 1024 * 1024;
+        let buf = |n: usize| Vec::<u8>::with_capacity(n);
+
+        // The first buffer is always kept, whatever its size.
+        assert!(should_recycle(&[], &buf(256 * 1024)));
+        assert!(should_recycle(&[], &buf(128 * mib)));
+
+        // Further buffers are kept while the total stays within the byte bound: two maximum-size
+        // pages fit, a third does not.
+        assert!(should_recycle(&[buf(32 * mib)], &buf(32 * mib)));
+        assert!(!should_recycle(&[buf(32 * mib)], &buf(32 * mib + 1)));
+        assert!(!should_recycle(&[buf(32 * mib), buf(32 * mib)], &buf(1)));
+        // A burst of eight 8 MiB chunks is recycled in full.
+        let eight: Vec<Vec<u8>> = (0..7).map(|_| buf(8 * mib)).collect();
+        assert!(should_recycle(&eight, &buf(8 * mib)));
+        // A first buffer already above the bound blocks any second one.
+        assert!(!should_recycle(&[buf(128 * mib)], &buf(1)));
+    }
+
     #[tokio::test]
-    async fn test_local_writer_thread_bounds_recycled_buffers() {
+    async fn test_local_writer_thread_recycles_large_chunk_and_bounds_pool() {
         let mut sink = ThreadedFile::new(tempfile::tempfile().unwrap())
             .ok()
             .unwrap();
-        // One caller write far larger than the pool cap, then more small ones.
+        // A chunk far above the byte bound is still kept once it drains.
         let big = vec![0x5a_u8; 32 * 1024 * 1024];
         std::future::poll_fn(|cx| sink.poll_write(cx, &big))
             .await
             .unwrap();
+        std::future::poll_fn(|cx| sink.poll_flush(cx))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while lock_ignore_poison(&sink.pool).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(lock_ignore_poison(&sink.pool)[0].capacity() >= big.len());
+
+        // Many more chunks never grow the pool past the byte bound (or the first buffer).
         for _ in 0..64 {
             let small = vec![1_u8; LOCAL_WRITER_BUFFER_CAPACITY];
             std::future::poll_fn(|cx| sink.poll_write(cx, &small))
@@ -3155,8 +3210,8 @@ mod tests {
             .map(Vec::capacity)
             .sum();
         assert!(
-            retained <= THREADED_MAX_POOLED_BYTES,
-            "retained {retained} bytes"
+            retained <= THREADED_MAX_POOLED_BYTES.max(big.len()),
+            "retained {retained}"
         );
     }
 
